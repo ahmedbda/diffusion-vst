@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Diffusion VERSION 0.4.0 LANGUAGES C CXX)
+project(Diffusion VERSION 0.4.2 LANGUAGES C CXX)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -17,7 +17,7 @@ if(NOT EXISTS "${IPLUG2_DIR}/iPlug2.cmake")
 endif()
 
 set(DIFFUSION_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/ibm-plex-sans")
-foreach(asset IN ITEMS IBMPlexSans-Regular.ttf IBMPlexSans-Medium.ttf LICENSE.txt)
+foreach(asset IN ITEMS IBMPlexSans-Regular.ttf LICENSE.txt)
   if(NOT EXISTS "${DIFFUSION_FONT_DIR}/${asset}")
     message(FATAL_ERROR "IBM Plex Sans asset ${asset} is missing. Restore the fonts as shown in README.md.")
   endif()
@@ -46,8 +46,18 @@ if(NOT TARGET Diffusion-vst3)
   message(FATAL_ERROR "The VST3 target is unavailable. Check the pinned VST3 SDK sources.")
 endif()
 
+set(DIFFUSION_RESOURCES "${CMAKE_BINARY_DIR}/out/Diffusion.vst3/Contents/Resources")
+set(IGRAPHICS_DEPS "${IPLUG2_DIR}/Dependencies/IGraphics")
 add_custom_command(TARGET Diffusion-vst3 POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DIFFUSION_FONT_DIR}/LICENSE.txt"
-          "${CMAKE_BINARY_DIR}/out/Diffusion.vst3/Contents/Resources/IBM-Plex-Sans-OFL.txt"
+          "${DIFFUSION_RESOURCES}/IBM-Plex-Sans-OFL.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${IPLUG2_DIR}/LICENSE.txt"
+          "${DIFFUSION_RESOURCES}/iPlug2-LICENSE.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${IPLUG2_DIR}/Dependencies/IPlug/VST3_SDK/public.sdk/LICENSE.txt"
+          "${DIFFUSION_RESOURCES}/VST3-SDK-MIT.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${IGRAPHICS_DEPS}/NanoVG/LICENSE.txt"
+          "${DIFFUSION_RESOURCES}/NanoVG-LICENSE.txt"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${IGRAPHICS_DEPS}/NanoSVG/LICENSE.txt"
+          "${DIFFUSION_RESOURCES}/NanoSVG-LICENSE.txt"
   VERBATIM
 )
