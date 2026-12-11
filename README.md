@@ -53,7 +53,7 @@ Run from the same PowerShell session after configuring the build.
 & (Join-Path (Split-Path $cmake) 'ctest.exe') --test-dir build/release -C Release --output-on-failure
 ```
 
-For a quick check, put `clicks-48k.wav` on a track and add a fresh instance. At the default settings, each click is followed by one echo 250 ms later. The plugin works offline after building. [Click file](test-audio/clicks-48k.wav)
+For a quick check, put clicks-48k.wav on a track and add a fresh instance. At the default settings, each click is followed by one echo 250 ms later. The plugin works offline after building. [Click file](test-audio/clicks-48k.wav)
 
 
 ## Dependencies
