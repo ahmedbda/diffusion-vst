@@ -33,62 +33,42 @@ public:
 
   void Draw(iplug::igraphics::IGraphics& graphics) override
   {
-    const auto& bounds = GetRECT();
-    const auto channel = bounds.GetReducedFromTop(13.f).GetFromTop(10.f);
-    const float left = channel.L + 4.f;
-    const float right = channel.R - 4.f;
-    const float y = channel.MH();
-    graphics.FillRoundRect(theme::kRecessed, channel, 2.f);
+    const auto field = GetRECT().GetCentredInside(std::min(GetRECT().W(), GetRECT().H()));
+    graphics.FillRoundRect(theme::kRecessed, field, 2.f);
+    const auto plot = field.GetPadded(-4.f);
+    graphics.DrawVerticalLine(theme::kDivider, plot.MW(), plot.T, plot.B);
+    graphics.DrawHorizontalLine(theme::kDivider, plot.MH(), plot.L, plot.R);
 
-    constexpr std::array labels{"L", "C", "R"};
-    const auto label = theme::Text(theme::kMeterLabelSize, theme::kSubdued, iplug::igraphics::EAlign::Center);
-    for (int tick = 0; tick < static_cast<int>(labels.size()); ++tick)
-    {
-      const float x = std::lerp(left, right, tick * 0.5f);
-      graphics.DrawText(label, labels[tick], {x - 5.f, bounds.T, x + 5.f, bounds.T + 12.f});
-      graphics.DrawVerticalLine(theme::kDisabled, x, y - 2.f, y + 2.f);
-    }
+    float peak = 0.0625f;
+    for (const auto& dot : mTrail)
+      if (dot.hasPoint())
+        peak = std::max({peak, std::abs(dot.point.side), std::abs(dot.point.mid)});
 
-    if (mPosition.center >= 0)
+    const float scale = plot.W() * 0.5f / peak;
+    for (const auto& dot : mTrail)
     {
-      const auto xAt = [&](int position) { return std::lerp(left, right, position / static_cast<float>(kSteps)); };
-      const float center = xAt(mPosition.center);
-      if (mPosition.spread > 0)
-        graphics.DrawLine(theme::kDelay, xAt(mPosition.center - mPosition.spread), y,
-                          xAt(mPosition.center + mPosition.spread), y, nullptr, 2.f);
-      graphics.FillCircle(theme::kDelay, center, y, 2.25f);
+      if (!dot.hasPoint())
+        continue;
+      const auto fadeAge = std::max(Clock::duration::zero(), mDrawTime - dot.time - kHold);
+      const float opacity = 1.f - Seconds(fadeAge).count() / Seconds(kFade).count();
+      auto color = theme::kDelay;
+      color.A = static_cast<int>(255.f * std::clamp(opacity, 0.f, 1.f));
+      graphics.FillCircle(color, plot.MW() + dot.point.side * scale, plot.MH() - dot.point.mid * scale, 1.5f);
     }
   }
 
 private:
   using Clock = std::chrono::steady_clock;
-  static constexpr int kSteps = 128;
+  using Seconds = std::chrono::duration<float>;
+  static constexpr auto kHold = std::chrono::milliseconds(330);
+  static constexpr auto kFade = std::chrono::milliseconds(330);
 
-  struct Position
+  struct Dot
   {
-    int center = -1;
-    int spread = 0;
-    bool operator==(const Position&) const = default;
+    DelayStereoMeter::Point point{};
+    Clock::time_point time{};
+    bool hasPoint() const { return time != Clock::time_point{}; }
   };
-
-  Position Measure() const
-  {
-    const float left = mMeter.leftPeak.load(std::memory_order_relaxed);
-    const float right = mMeter.rightPeak.load(std::memory_order_relaxed);
-    const float peaks = left + right;
-    if (!(peaks > 1.e-5f) || !std::isfinite(peaks))
-      return {};
-
-    const float mid = mMeter.midRms.load(std::memory_order_relaxed);
-    const float side = mMeter.sideRms.load(std::memory_order_relaxed);
-    const float midEnergy = mid * mid;
-    const float sideEnergy = side * side;
-    const float energy = midEnergy + sideEnergy;
-    const float center = std::clamp(right / peaks, 0.f, 1.f);
-    // At a hard-panned position there is no width to draw outside the channel.
-    const float spread = energy > 0.f && std::isfinite(energy) ? std::min({sideEnergy / energy, center, 1.f - center}) : 0.f;
-    return {static_cast<int>(std::lround(center * kSteps)), static_cast<int>(std::lround(spread * kSteps))};
-  }
 
   void Refresh()
   {
@@ -96,18 +76,50 @@ private:
     if (now < mNextRefresh)
       return;
     mNextRefresh = now + std::chrono::milliseconds(33);
+    mDrawTime = now;
 
-    const Position next = Measure();
-    if (next != mPosition)
+    bool repaint = false;
+    const auto latest = mMeter.Latest();
+    const auto reset = mMeter.ResetSequence();
+    if (reset != mSeenReset)
     {
-      mPosition = next;
-      SetDirty(false);
+      mTrail.fill({});
+      mSeenReset = mReadSequence = reset;
+      repaint = true;
     }
+
+    constexpr auto capacity = DelayStereoMeter::kCapacity;
+    const auto firstRecent = latest >= capacity ? latest - capacity + 1 : 1;
+    for (auto sequence = std::max(mReadSequence + 1, firstRecent); sequence <= latest; ++sequence)
+    {
+      DelayStereoMeter::Point point;
+      if (mMeter.Read(sequence, point))
+      {
+        mTrail[sequence % capacity] = {point, now};
+        repaint = true;
+      }
+    }
+    mReadSequence = std::max(mReadSequence, latest);
+
+    for (auto& dot : mTrail)
+    {
+      if (dot.hasPoint() && now - dot.time > kHold)
+      {
+        if (now - dot.time >= kHold + kFade)
+          dot = {};
+        repaint = true;
+      }
+    }
+    if (repaint)
+      SetDirty(false);
   }
 
   const DelayStereoMeter& mMeter;
+  std::array<Dot, DelayStereoMeter::kCapacity> mTrail{};
+  std::uint64_t mSeenReset = 0;
+  std::uint64_t mReadSequence = 0;
+  Clock::time_point mDrawTime{};
   Clock::time_point mNextRefresh{};
-  Position mPosition;
 };
 
 class PeakMeters final : public iplug::igraphics::IControl
@@ -154,6 +166,7 @@ private:
 
   struct Level
   {
+    float db = -160.f;
     int tenthsDb = kSilence;
     bool clipping = false;
     bool operator==(const Level&) const = default;
@@ -163,8 +176,9 @@ private:
   {
     if (!std::isfinite(peak) || peak <= 0.f)
       return {};
-    const int tenths = static_cast<int>(std::lround(200.f * std::log10(peak)));
-    return {std::max(kSilence + 1, tenths), peak >= 1.f};
+    const float db = 20.f * std::log10(peak);
+    const int tenths = static_cast<int>(std::lround(10.f * db));
+    return {db, std::max(kSilence + 1, tenths), peak >= 1.f};
   }
 
   void Refresh()
@@ -199,7 +213,7 @@ private:
   {
     const IRECT track = Track(row);
     const IRECT labels = row.GetFromTop(13.f);
-    graphics.DrawText(theme::Text(theme::kMeterLabelSize, theme::kSubdued), "dBFS", labels.GetFromLeft(kLabelWidth));
+    graphics.DrawText(theme::Text(theme::kSubdued), "dBFS", labels.GetFromLeft(kLabelWidth));
 
     struct Tick { float db; const char* text; };
     constexpr std::array<Tick, 5> ticks{{
@@ -207,7 +221,7 @@ private:
       {-18.f, "\xE2\x88\x92" "18"}, {-6.f, "\xE2\x88\x92" "6"}, {0.f, "0"}
     }};
 
-    const auto label = theme::Text(theme::kMeterLabelSize, theme::kSubdued, EAlign::Center);
+    const auto label = theme::Text(theme::kSubdued, EAlign::Center);
     for (const auto& tick : ticks)
     {
       const float x = LevelX(track, tick.db);
@@ -226,10 +240,10 @@ private:
   static void DrawRow(IGraphics& graphics, const IRECT& row, const char* label, const Level& level)
   {
     const IRECT track = Track(row);
-    graphics.DrawText(theme::Text(theme::kMeterLabelSize, theme::kSecondary), label, row.GetFromLeft(kLabelWidth));
-    graphics.FillRect(theme::kRecessed, track);
+    graphics.DrawText(theme::Text(theme::kSecondary), label, row.GetFromLeft(kLabelWidth));
+    graphics.FillRoundRect(theme::kRecessed, track, 1.f);
 
-    const float fill = LevelX(track, static_cast<float>(level.tenthsDb) * 0.1f);
+    const float fill = LevelX(track, level.db);
     const float normal = LevelX(track, kNormalDb);
     const float high = LevelX(track, kHighDb);
     FillBand(graphics, track, fill, track.L, normal, theme::kMeterLow);
@@ -238,14 +252,14 @@ private:
     if (level.clipping)
       graphics.FillRect(theme::kMeterClip, track.GetFromRight(3.f));
 
-    char value[24] = "\xE2\x88\x92\xE2\x88\x9E";
+    char value[24] = "Silent";
     if (level.tenthsDb != kSilence)
     {
       const char* sign = level.tenthsDb < 0 ? "\xE2\x88\x92" : (level.tenthsDb > 0 ? "+" : "");
       std::snprintf(value, sizeof(value), "%s%.1f", sign, std::abs(level.tenthsDb) / 10.0);
     }
     const IColor& color = level.clipping ? theme::kMeterClip : level.tenthsDb == kSilence ? theme::kSubdued : theme::kText;
-    graphics.DrawText(theme::ValueText(11.f, color, EAlign::Far), value, row.GetFromRight(kValueWidth));
+    graphics.DrawText(theme::Text(color, EAlign::Far), value, row.GetFromRight(kValueWidth));
   }
 
   const std::atomic<float>& mInput;

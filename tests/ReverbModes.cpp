@@ -66,17 +66,32 @@ void CheckImpulseAndInvalidation(Reverb& reverb, int rate, Type type, double ons
   Require(allocations == preparedAllocations, "Audio frames allocated memory");
 }
 
-std::vector<Stereo> ToneResponse(int rate, double frequency, Type type)
+struct Tone
 {
+  int rate;
+  double frequency;
+  double peak = 0.35;
+  double decay = 4.5;
+  double damping = 25.0;
+};
+
+std::vector<Stereo> ToneResponse(const Tone& test, Type type, bool reenter = false)
+{
+  const auto [rate, frequency, peak, decay, damping] = test;
   Reverb reverb;
-  reverb.Reset(rate, 4.5, 25.0, type);
+  reverb.Reset(rate, decay, damping, type);
   std::vector<Stereo> audio;
   audio.reserve(2 * rate);
   for (int i = 0; i < 2 * rate; ++i)
   {
     const double envelope = std::clamp(std::min(i, rate - i) / (0.15 * rate), 0.0, 1.0);
-    const double tone = 0.35 * envelope * std::sin(2.0 * std::numbers::pi * frequency * i / rate);
-    audio.push_back(reverb.ProcessFrame(tone, tone));
+    double input = peak * envelope * std::sin(2.0 * std::numbers::pi * frequency * i / rate);
+    if (reenter)
+    {
+      const double onset = std::clamp((i / static_cast<double>(rate) - 1.2) / 0.015, 0.0, 1.0);
+      input += peak * onset * std::sin(2.0 * std::numbers::pi * 719.0 * i / rate);
+    }
+    audio.push_back(reverb.ProcessFrame(input, input));
   }
   return audio;
 }
@@ -110,18 +125,58 @@ double BandEnergy(const std::vector<Stereo>& signal, int rate, double frequency,
   return energy / (static_cast<double>(length) * length);
 }
 
-void CheckOctave(int rate, double frequency)
+void CheckOctave(const Tone& test)
 {
-  const auto hall = ToneResponse(rate, frequency, Type::Hall);
-  const auto shimmer = ToneResponse(rate, frequency, Type::Shimmer);
+  const auto [rate, frequency, peak, decay, damping] = test;
+  const auto hall = ToneResponse(test, Type::Hall);
+  const auto shimmer = ToneResponse(test, Type::Shimmer);
   const double fundamental = BandEnergy(shimmer, rate, frequency, 0.4, 0.9);
   const double pitched = BandEnergy(shimmer, rate, 2.0 * frequency, 0.4, 0.9);
   const double octaveTail = BandEnergy(shimmer, rate, 2.0 * frequency, 1.1, 1.6);
   const double hallTail = BandEnergy(hall, rate, 2.0 * frequency, 1.1, 1.6);
-  Require(fundamental > 1e-5 && pitched > 0.01 * fundamental, "Shimmer did not create an audible octave band");
-  Require(octaveTail > 1e-6 && octaveTail > 50.0 * hallTail, "Shimmer octave failed to ring into the tail");
   std::cout << rate << " Hz, " << frequency << " Hz tone, octave/fundamental while driven " << pitched / fundamental
             << ", octave tail energy " << octaveTail << ", Hall comparison " << hallTail << '\n';
+  Require(fundamental > 0.0001 * peak * peak && pitched < 0.01 * fundamental,
+          "The octave obscured the sustained input");
+  Require(octaveTail > 0.000005 * peak * peak && octaveTail > 50.0 * hallTail,
+          "Shimmer octave failed to ring into the tail");
+}
+
+void CheckOctaveDuckingOnReentry()
+{
+  constexpr Tone test{48000, 220.0, 0.10, 4.5, 25.0};
+  const auto solo = ToneResponse(test, Type::Shimmer);
+  const auto reentry = ToneResponse(test, Type::Shimmer, true);
+  const double octave = 2.0 * test.frequency;
+  const double freeTail = BandEnergy(solo, test.rate, octave, 1.26, 1.56);
+  const double duckedTail = BandEnergy(reentry, test.rate, octave, 1.26, 1.56);
+  Require(duckedTail < 0.20 * freeTail, "An old octave tail obscured the next note");
+  std::cout << "Octave tail energy on re-entry " << duckedTail / freeTail << " of free tail\n";
+}
+
+void CheckShimmerOnset()
+{
+  constexpr int rate = 48000;
+  constexpr double gainRatio = 128.0;
+  const int firstOctaveTap = static_cast<int>(std::round(0.0377 * rate) + std::round(0.119 * rate));
+  Reverb loud;
+  Reverb quiet;
+  loud.Reset(rate, 2.4, 45.0, Type::Shimmer);
+  quiet.Reset(rate, 2.4, 45.0, Type::Shimmer);
+
+  double tailDifference = 0.0;
+  for (int i = 0; i < rate / 3; ++i)
+  {
+    const double input = 0.25 * std::sin(2.0 * std::numbers::pi * 220.0 * i / rate);
+    const auto a = loud.ProcessFrame(input, input);
+    const auto b = quiet.ProcessFrame(input / gainRatio, input / gainRatio);
+    const double difference = Amplitude({a[0] - gainRatio * b[0], a[1] - gainRatio * b[1]});
+    if (i < firstOctaveTap)
+      Require(difference < 1e-12, "Shimmer ducking coloured the ordinary reverb onset");
+    else
+      tailDifference = std::max(tailDifference, difference);
+  }
+  Require(tailDifference > 1e-5, "Octave tail ignored the input level");
 }
 
 void CheckTransitionsAndStability(int rate)
@@ -170,13 +225,13 @@ void CheckTransitionsAndStability(int rate)
   Require(allocations == preparedAllocations, "Algorithm change allocated memory");
 }
 
-void CheckTailEstimate(Type type)
+void CheckTailEstimate(Type type, double decay = 8.0)
 {
   constexpr int rate = 48000;
   Reverb reverb;
-  reverb.Reset(rate, 8.0, 0.0, type);
+  reverb.Reset(rate, decay, 0.0, type);
   double lastPeak = 0.0;
-  const int tail = static_cast<int>(Reverb::TailSeconds(8.0, type) * rate);
+  const int tail = static_cast<int>(Reverb::TailSeconds(decay, type) * rate);
   for (int i = 0; i < tail + rate / 4; ++i)
   {
     const auto wet = reverb.ProcessFrame(i == 0 ? 1.0 : 0.0, 0.0);
@@ -211,9 +266,14 @@ int main()
     CheckTransitionsAndStability(rate);
   }
 
-  CheckOctave(48000, 220.0);
-  CheckOctave(48000, 277.18);
-  CheckOctave(96000, 329.63);
+  CheckOctave({48000, 220.0});
+  CheckOctave({48000, 277.18});
+  CheckOctave({96000, 329.63});
+  CheckOctave({44100, 165.0, 0.07, 2.4, 45.0});
+  CheckOctave({48000, 284.0, 0.025, 2.4, 45.0});
+  CheckOctaveDuckingOnReentry();
+  CheckShimmerOnset();
+  CheckTailEstimate(Type::Shimmer, 0.3);
   for (Type type : kTypes)
     CheckTailEstimate(type);
   std::cout << "Reverb modes, algorithm transitions, and tails passed.\n";

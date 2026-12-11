@@ -41,6 +41,8 @@ public:
     mRampFrames = std::max(1, static_cast<int>(std::round(0.030 * mSampleRate)));
     mTypeRampFrames = std::max(1, static_cast<int>(std::round(0.020 * mSampleRate)));
     mHighpassPole = std::exp(-2.0 * std::numbers::pi * 20.0 / mSampleRate);
+    mShimmerRelease = std::exp(-1.0 / (0.045 * mSampleRate));
+    mShimmerSmoothing = std::exp(-1.0 / (0.006 * mSampleRate));
 
     std::size_t longestReflection = 1;
     for (const auto& space : kSpaces)
@@ -60,7 +62,9 @@ public:
 
       mEarly[channel].Prepare(longestReflection);
       mEarly[channel].SetLength(longestReflection);
-      mPitch[channel].Prepare(mSampleRate, Frames(kGrainSeconds[channel]));
+      const auto& taps = kShimmerTapSeconds[channel];
+      mShimmer[channel].Prepare(mSampleRate, Frames(kGrainSeconds[channel]),
+                                {Frames(taps[0]), Frames(taps[1]), Frames(taps[2])});
     }
 
     for (std::size_t line = 0; line < mLate.size(); ++line)
@@ -116,8 +120,10 @@ public:
       line.Invalidate();
     for (auto& channel : mEarly)
       channel.Invalidate();
-    for (auto& channel : mPitch)
+    for (auto& channel : mShimmer)
       channel.Invalidate();
+    mShimmerInputPeak = 0.0;
+    mShimmerGain = 1.0;
     mInputState = {};
     mDampedState.fill(0.0);
   }
@@ -154,9 +160,6 @@ public:
     }
 
     MixFeedback(feedback);
-    if (mType == Type::Shimmer)
-      PitchFeedback(feedback);
-
     for (std::size_t line = 0; line < mLate.size(); ++line)
     {
       const double injected = kInputSign[line] * input[line % input.size()];
@@ -164,7 +167,9 @@ public:
     }
 
     wet = {kMatrixScale * wet[0], kMatrixScale * wet[1]};
-    if (mType == Type::Room || mType == Type::Hall)
+    if (mType == Type::Shimmer)
+      AddShimmer(highpassed, wet);
+    else if (mType == Type::Room || mType == Type::Hall)
       AddReflections(highpassed, wet);
     return {typeLevel * wet[0], typeLevel * wet[1]};
   }
@@ -173,6 +178,9 @@ private:
   static constexpr std::size_t kLineCount = 8;
   static constexpr double kMatrixScale = 0.3535533905932738; // 1 / sqrt(8)
   static constexpr std::array kGrainSeconds{0.053, 0.072};
+  static constexpr std::array kShimmerTapSeconds{
+    std::array{0.119, 0.157, 0.191}, std::array{0.131, 0.173, 0.207}
+  };
   static constexpr std::array kInputSign{1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0};
   static constexpr std::array kLeftOutputSign{1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0};
   static constexpr std::array kRightOutputSign{1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0};
@@ -314,6 +322,37 @@ private:
     std::array<double, 4> lowpass{};
   };
 
+  struct ShimmerTail
+  {
+    void Prepare(double sampleRate, std::size_t grainFrames, const std::array<std::size_t, 3>& taps)
+    {
+      pitch.Prepare(sampleRate, grainFrames);
+      tapFrames = taps;
+      delay.Prepare(taps.back());
+      delay.SetLength(taps.back());
+    }
+
+    void Invalidate() noexcept
+    {
+      pitch.Invalidate();
+      delay.Invalidate();
+    }
+
+    double Process(double lateReverb) noexcept
+    {
+      const double spread = 0.50 * delay.Read(tapFrames[0]) - 0.27 * delay.Read(tapFrames[1]) +
+                            0.23 * delay.Read(tapFrames[2]);
+      // The short taps and low recirculation keep the octave diffuse and bounded.
+      const double source = std::clamp(lateReverb + 0.10 * spread, -8.0, 8.0);
+      delay.Push(pitch.Process(source));
+      return spread;
+    }
+
+    OctaveUp pitch;
+    Delay delay;
+    std::array<std::size_t, 3> tapFrames{};
+  };
+
   struct Coefficients
   {
     std::array<double, kLineCount> feedback{};
@@ -448,27 +487,21 @@ private:
       mEarly[channel].Push(input[channel]);
   }
 
-  void PitchFeedback(std::array<double, kLineCount>& feedback) noexcept
+  void AddShimmer(const std::array<double, 2>& input, std::array<double, 2>& wet) noexcept
   {
-    // Replace part of two orthogonal projections with their pitched versions.
-    // The other directions retain their ordinary decay and feedback gains.
-    double left = 0.0;
-    double right = 0.0;
-    for (std::size_t line = 0; line < feedback.size(); ++line)
-    {
-      left += kLeftOutputSign[line] * feedback[line];
-      right += kRightOutputSign[line] * feedback[line];
-    }
-    left *= kMatrixScale;
-    right *= kMatrixScale;
-    const double leftShift = 0.66 * kMatrixScale * (mPitch[0].Process(left) - left);
-    const double rightShift = 0.66 * kMatrixScale * (mPitch[1].Process(right) - right);
-    for (std::size_t line = 0; line < feedback.size(); ++line)
-    {
-      const double shifted = feedback[line] + kLeftOutputSign[line] * leftShift + kRightOutputSign[line] * rightShift;
-      // Bound the loop even when a host sends extreme sample values.
-      feedback[line] = std::clamp(Quiet(shifted), -8.0 / kMatrixScale, 8.0 / kMatrixScale);
-    }
+    // Keep the ordinary reverb intact and tuck just the octave tail under active input.
+    constexpr double detectorCeiling = 0.08; // Keep recovery consistent for louder notes.
+    constexpr double activityFloor = 0.0008;
+    constexpr double fullActivity = 0.018;
+    constexpr double activeGain = 0.10;
+    constexpr double tailGain = 0.55;
+    const double inputPeak = std::min(detectorCeiling, std::max(std::abs(input[0]), std::abs(input[1])));
+    mShimmerInputPeak = std::max(inputPeak, Quiet(mShimmerInputPeak * mShimmerRelease));
+    const double activity = std::clamp((mShimmerInputPeak - activityFloor) / (fullActivity - activityFloor), 0.0, 1.0);
+    const double target = std::lerp(1.0, activeGain, activity);
+    mShimmerGain = std::lerp(target, mShimmerGain, mShimmerSmoothing);
+    for (std::size_t channel = 0; channel < wet.size(); ++channel)
+      wet[channel] += tailGain * mShimmerGain * mShimmer[channel].Process(wet[channel]);
   }
 
   static void MixFeedback(std::array<double, kLineCount>& feedback) noexcept
@@ -488,7 +521,7 @@ private:
   std::array<std::array<Delay, 3>, 2> mDiffusers;
   std::array<Delay, kLineCount> mLate;
   std::array<Delay, 2> mEarly;
-  std::array<OctaveUp, 2> mPitch;
+  std::array<ShimmerTail, 2> mShimmer;
   std::array<std::array<std::size_t, 4>, 2> mReflectionFrames{};
   std::array<HighpassState, 2> mInputState{};
   std::array<double, kLineCount> mDampedState{};
@@ -497,6 +530,10 @@ private:
   Coefficients mStep;
   double mSampleRate = 48000.0;
   double mHighpassPole = 0.0;
+  double mShimmerRelease = 0.0;
+  double mShimmerSmoothing = 0.0;
+  double mShimmerInputPeak = 0.0;
+  double mShimmerGain = 1.0;
   double mDiffuserGain = 0.61;
   double mDecay = 2.4;
   double mDamping = 45.0;

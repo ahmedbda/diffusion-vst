@@ -23,6 +23,9 @@ constexpr int kV1StateSize = kStateHeaderSize + kV1ParamCount * sizeof(double);
 constexpr int kStateSize = kStateHeaderSize + kNumParams * sizeof(double);
 constexpr double kLegacyGlobalMix = 100.0;
 constexpr double kDefaultBalance = 50.0;
+constexpr int kSampleCodeScale = 32767;
+static_assert(PLUG_WIDTH * kEditorLayoutHeight == PLUG_HEIGHT * kEditorLayoutWidth);
+constexpr float kEditorScale = static_cast<float>(PLUG_WIDTH) / kEditorLayoutWidth;
 
 bool IsStateSize(int remaining, int parameterBytes)
 {
@@ -34,6 +37,59 @@ void UpdatePeak(std::atomic<float>& meter, double blockPeak, double falloff)
   const double peak = std::max(blockPeak, meter.load(std::memory_order_relaxed) * falloff);
   meter.store(peak > 1.0e-8 ? static_cast<float>(peak) : 0.f, std::memory_order_relaxed);
 }
+}
+
+void DelayStereoMeter::Reset(double sampleRate) noexcept
+{
+  mFramesPerPoint = std::max(1, static_cast<int>(std::lround(sampleRate / 1600.0)));
+  mFrames = 0;
+  mStrength = 0.0;
+  ++mWritten;
+  mReset.store(mWritten, std::memory_order_release);
+  mPublished.store(mWritten, std::memory_order_release);
+}
+
+void DelayStereoMeter::Push(double left, double right) noexcept
+{
+  const double strength = std::max(std::abs(left), std::abs(right));
+  if (strength > mStrength && std::isfinite(left) && std::isfinite(right))
+  {
+    mStrength = strength;
+    mLeft = left;
+    mRight = right;
+  }
+
+  if (++mFrames < mFramesPerPoint)
+    return;
+  mFrames = 0;
+  // Keep the strongest sample in each short time window so sparse echoes are visible.
+  if (mStrength > 2.0 / kSampleCodeScale)
+  {
+    const double limit = std::max(1.0, mStrength);
+    const auto encode = [limit](double sample) {
+      return static_cast<std::uint64_t>(std::lround(sample / limit * kSampleCodeScale) + kSampleCodeScale);
+    };
+    ++mWritten;
+    // The slot and its sequence fit in one atomic word, so the GUI can detect any overwritten slot.
+    const auto record = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(mWritten)) << 32) |
+                        (encode(mRight) << 16) | encode(mLeft);
+    mRecords[mWritten % kCapacity].store(record, std::memory_order_relaxed);
+    mPublished.store(mWritten, std::memory_order_release);
+  }
+  mStrength = 0.0;
+}
+
+bool DelayStereoMeter::Read(std::uint64_t sequence, Point& point) const noexcept
+{
+  const auto record = mRecords[sequence % kCapacity].load(std::memory_order_relaxed);
+  if (static_cast<std::uint32_t>(record >> 32) != static_cast<std::uint32_t>(sequence))
+    return false;
+
+  const int left = static_cast<int>(record & 0xFFFFU) - kSampleCodeScale;
+  const int right = static_cast<int>((record >> 16) & 0xFFFFU) - kSampleCodeScale;
+  point = {static_cast<float>(right - left) / kSampleCodeScale,
+           static_cast<float>(left + right) / kSampleCodeScale};
+  return true;
 }
 
 Diffusion::Diffusion(const iplug::InstanceInfo& info)
@@ -71,7 +127,7 @@ Diffusion::Diffusion(const iplug::InstanceInfo& info)
 
   mMakeGraphicsFunc = [this] {
     using namespace iplug::igraphics;
-    return MakeGraphics(*this, PLUG_WIDTH, PLUG_HEIGHT, PLUG_FPS, GetScaleForScreen(PLUG_WIDTH, PLUG_HEIGHT));
+    return MakeGraphics(*this, kEditorLayoutWidth, kEditorLayoutHeight, PLUG_FPS, kEditorScale);
   };
   mLayoutFunc = [this](iplug::igraphics::IGraphics* graphics) {
     diffusion::LayoutEditor(graphics, mInputPeak, mOutputPeak, mDelayStereo);
@@ -86,10 +142,7 @@ void Diffusion::OnReset()
   mProcessor.Reset(sampleRate, GetParameters());
   mInputPeak.store(0.f, std::memory_order_relaxed);
   mOutputPeak.store(0.f, std::memory_order_relaxed);
-  mDelayStereo.leftPeak.store(0.f, std::memory_order_relaxed);
-  mDelayStereo.rightPeak.store(0.f, std::memory_order_relaxed);
-  mDelayStereo.midRms.store(0.f, std::memory_order_relaxed);
-  mDelayStereo.sideRms.store(0.f, std::memory_order_relaxed);
+  mDelayStereo.Reset(sampleRate);
 }
 
 Steinberg::tresult PLUGIN_API Diffusion::process(Steinberg::Vst::ProcessData& data)
@@ -116,24 +169,12 @@ void Diffusion::ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, in
 
   double inputPeak = 0.0;
   double outputPeak = 0.0;
-  double delayLeftPeak = 0.0;
-  double delayRightPeak = 0.0;
-  double delayMidEnergy = 0.0;
-  double delaySideEnergy = 0.0;
   for (int frame = 0; frame < frameCount; ++frame)
   {
     const DelayLine::Stereo dry{left ? left[frame] : 0.0, right ? right[frame] : 0.0};
     DelayLine::Stereo delayReturn{};
     const auto result = mProcessor.ProcessFrame(dry, !stereo, &delayReturn);
-    // Analyze the wet return without feeding any measurements back into the DSP.
-    const double delayLeft = std::clamp(delayReturn[0], -4.0, 4.0);
-    const double delayRight = std::clamp(delayReturn[1], -4.0, 4.0);
-    const double mid = 0.5 * (delayLeft + delayRight);
-    const double side = 0.5 * (delayLeft - delayRight);
-    delayLeftPeak = std::max(delayLeftPeak, std::abs(delayLeft));
-    delayRightPeak = std::max(delayRightPeak, std::abs(delayRight));
-    delayMidEnergy += mid * mid;
-    delaySideEnergy += side * side;
+    mDelayStereo.Push(delayReturn[0], delayReturn[1]);
     inputPeak = std::max({inputPeak, std::abs(dry[0]), std::abs(dry[1])});
     if (outputChannels > 0)
     {
@@ -150,13 +191,6 @@ void Diffusion::ProcessBlock(iplug::sample** inputs, iplug::sample** outputs, in
   const double falloff = std::exp(-frameCount / (0.25 * mSampleRate.load(std::memory_order_relaxed)));
   UpdatePeak(mInputPeak, inputPeak, falloff);
   UpdatePeak(mOutputPeak, outputPeak, falloff);
-  if (frameCount > 0)
-  {
-    UpdatePeak(mDelayStereo.leftPeak, delayLeftPeak, falloff);
-    UpdatePeak(mDelayStereo.rightPeak, delayRightPeak, falloff);
-    UpdatePeak(mDelayStereo.midRms, std::sqrt(delayMidEnergy / frameCount), falloff);
-    UpdatePeak(mDelayStereo.sideRms, std::sqrt(delaySideEnergy / frameCount), falloff);
-  }
 }
 
 Steinberg::uint32 PLUGIN_API Diffusion::getTailSamples()
